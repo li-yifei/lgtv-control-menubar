@@ -114,7 +114,7 @@ func (c Controller) snapshot(ctx context.Context, withInputs bool) (State, []Inp
 	state := State{
 		Host: cfg.Host, Model: nonEmpty(cfg.Model),
 		Volume: intValue(first(volumeStatus["volume"], payload["volume"])),
-		Muted:  boolValue(first(volumeStatus["muteStatus"], payload["muted"], payload["mute"])),
+		Muted:  muteState(payload),
 	}
 	foreground, _ := s.request(ctx, "ssap://com.webos.applicationManager/getForegroundAppInfo", nil)
 	state.CurrentAppID = stringValue(foreground["appId"])
@@ -206,13 +206,19 @@ func (c Controller) ToggleMute(ctx context.Context) error {
 		return err
 	}
 	defer s.conn.CloseNow()
+	return s.toggleMute(ctx)
+}
+
+func (s *session) toggleMute(ctx context.Context) error {
 	payload, err := s.request(ctx, "ssap://audio/getVolume", nil)
 	if err != nil {
 		return err
 	}
-	volume, _ := payload["volumeStatus"].(map[string]any)
-	muted := isTrue(first(volume["muteStatus"], payload["muted"], payload["mute"]))
-	return s.command(ctx, "ssap://audio/setMute", map[string]any{"mute": !muted})
+	muted := muteState(payload)
+	if muted == nil {
+		return errors.New("TV did not report its mute state. Set mute on or off explicitly")
+	}
+	return s.command(ctx, "ssap://audio/setMute", map[string]any{"mute": !*muted})
 }
 
 func (c Controller) SetMute(ctx context.Context, muted bool) error {
@@ -297,15 +303,42 @@ func intValue(value any) *int {
 	return nil
 }
 
+// Firmware versions report mute under volumeStatus or in the top-level reply.
+// An unavailable state must not be treated as false when toggling.
+func muteState(payload map[string]any) *bool {
+	if payload["returnValue"] == false {
+		return nil
+	}
+	volume, _ := payload["volumeStatus"].(map[string]any)
+	for _, fields := range []map[string]any{volume, payload} {
+		for _, key := range []string{"muteStatus", "muted", "mute"} {
+			if muted := boolValue(fields[key]); muted != nil {
+				return muted
+			}
+		}
+	}
+	return nil
+}
+
 func boolValue(value any) *bool {
 	var result bool
 	switch v := value.(type) {
 	case bool:
 		result = v
 	case float64:
-		result = v != 0
+		if v != 0 && v != 1 {
+			return nil
+		}
+		result = v == 1
 	case string:
-		result = strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || v == "1"
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "yes", "1", "on":
+			result = true
+		case "false", "no", "0", "off":
+			result = false
+		default:
+			return nil
+		}
 	default:
 		return nil
 	}
@@ -313,6 +346,10 @@ func boolValue(value any) *bool {
 }
 
 func isTrue(value any) bool {
+	// Keep the existing non-zero semantics for input connection and signal flags.
+	if v, ok := value.(float64); ok {
+		return v != 0
+	}
 	result := boolValue(value)
 	return result != nil && *result
 }
